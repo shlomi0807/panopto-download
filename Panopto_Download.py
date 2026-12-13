@@ -8,9 +8,11 @@ What this does
 You paste the URL of a Panopto "Viewer.aspx" lecture page that YOU are
 already authorized to view with your own university account. The script:
 
-  1. Opens a real Chromium window (via Playwright) using a persistent
+  1. Opens your installed Chrome / Edge (via Playwright) with a persistent
      profile, so you only have to log in once.
-  2. Waits for you to log in (if needed) and press Play on the lecture.
+  2. Takes up to 20 lecture URLs and handles them one after another in
+     that same browser window. Waits for you to log in (if needed - only
+     the first lecture usually needs it) and press Play.
   3. Watches network traffic for every HLS master playlist (master.m3u8)
      and/or direct CloudFront MP4 URL. Panopto sessions often contain
      MORE THAN ONE video stream (e.g. a primary camera feed and a
@@ -22,8 +24,11 @@ already authorized to view with your own university account. The script:
      for each stream (Panopto serves one big MP4 file sliced via HTTP
      Range requests, not separate .ts segment files).
   6. Remuxes each stream into a clean, seekable MP4 with ffmpeg.
-  7. Saves everything into a folder named after the lecture, on your
-     Desktop, with one file per stream.
+  7. Saves everything into a folder named after the lecture, with one
+     file per stream, in the folder you choose.
+  8. Checks free disk space before each download (a video needs about
+     twice its own size while it is being converted) and lets you free
+     up space and retry, instead of failing half way.
 
 This does NOT bypass DRM or any access control. It simply automates
 grabbing the exact same authenticated stream URLs your browser already
@@ -35,8 +40,8 @@ Requirements
     pip install playwright requests
 
 Google Chrome (or Microsoft Edge) must be installed - no separate browser
-download is needed. ffmpeg must be installed and available on PATH (or
-set FFMPEG_PATH below).
+download is needed. ffmpeg is optional: an installed one is used if found,
+otherwise the copy bundled with `pip install imageio-ffmpeg`.
 
 Build a standalone app (keep the console window - the script is interactive):
     pip install pyinstaller imageio-ffmpeg
@@ -47,9 +52,10 @@ Usage
 -----
     python panopto_download.py
 
-Then paste the Panopto lecture page URL when prompted.
+Then paste up to 20 Panopto lecture URLs (one per line) when prompted.
 """
 
+import errno
 import json
 import re
 import sys
@@ -65,8 +71,8 @@ try:
     from playwright.sync_api import sync_playwright
 except ImportError:
     print("Playwright is not installed.")
-    print("Run:  pip install playwright requests")
-    print("Then: playwright install chromium")
+    print("Run:  pip install playwright requests imageio-ffmpeg")
+    print("(Linux, or no Chrome/Edge installed: also run  python -m playwright install chromium)")
     sys.exit(1)
 
 
@@ -77,6 +83,9 @@ except ImportError:
 NETWORK_WAIT_SECONDS = 300   # max total time to wait for any stream to appear
 QUIET_PERIOD_SECONDS = 4     # stop collecting once no new stream URL for this long
 MAX_COLLECT_SECONDS = 40     # but never collect for longer than this after first hit
+MAX_BATCH_URLS = 20          # most lecture URLs accepted in one batch
+SAFETY_MARGIN_BYTES = 500 * 1024 ** 2   # always keep at least this much free on top
+LOW_SPACE_WARNING_BYTES = 5 * 1024 ** 3  # warn at startup below this much free space
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -110,12 +119,6 @@ def get_profile_dir() -> Path:
     return d
 
 
-def get_temp_dir() -> Path:
-    d = Path.home() / ".panopto_downloader_temp"
-    d.mkdir(parents=True, exist_ok=True)
-    return d
-
-
 def get_config_path() -> Path:
     if sys.platform == "win32":
         import os
@@ -142,6 +145,38 @@ def save_config(cfg: dict):
         get_config_path().write_text(json.dumps(cfg), encoding="utf-8")
     except Exception:
         pass  # not critical if this fails
+
+
+def get_cookie_file() -> Path:
+    return get_config_path().parent / "session_cookies.json"
+
+
+def load_saved_cookies(context):
+    """Restore the login session saved by a previous run. Browsers drop
+    'session' cookies when they close, so we keep our own copy - this is
+    what lets you skip the login next time (until the site's own session
+    expires). Delete session_cookies.json to log out."""
+    cookie_file = get_cookie_file()
+    if not cookie_file.exists():
+        return
+    try:
+        cookies = json.loads(cookie_file.read_text(encoding="utf-8"))
+        now = time.time()
+        valid = [c for c in cookies if c.get("expires", -1) in (-1, 0) or c["expires"] > now]
+        if valid:
+            context.add_cookies(valid)
+    except Exception:
+        pass  # a stale or corrupt file just means you log in again
+
+
+def save_cookies(context):
+    try:
+        cookie_file = get_cookie_file()
+        cookie_file.write_text(json.dumps(context.cookies()), encoding="utf-8")
+        if sys.platform != "win32":
+            cookie_file.chmod(0o600)  # only the current user can read it
+    except Exception:
+        pass
 
 
 def find_ffmpeg() -> str:
@@ -195,6 +230,100 @@ def unique_path(path: Path) -> Path:
 
 
 # ----------------------------------------------------------------------
+# Disk-space protection
+# ----------------------------------------------------------------------
+
+class StopBatch(Exception):
+    """Raised when the user chooses to quit the whole batch."""
+
+
+def format_size(n: float) -> str:
+    if n >= 1024 ** 3:
+        return f"{n / 1024 ** 3:.2f} GB"
+    return f"{n / 1024 ** 2:.0f} MB"
+
+
+def is_disk_full(e: BaseException) -> bool:
+    return isinstance(e, OSError) and (
+        e.errno == errno.ENOSPC or getattr(e, "winerror", None) in (39, 112)
+    )
+
+
+def remove_quietly(path: Path):
+    try:
+        if path.exists():
+            path.unlink()
+    except OSError:
+        pass
+
+
+def report_free_space(path: Path):
+    try:
+        free = shutil.disk_usage(path).free
+    except OSError:
+        return
+    print(f"Free space on that drive: {format_size(free)}")
+    if free < LOW_SPACE_WARNING_BYTES:
+        print("  WARNING: very little free space - long lectures may not fit.")
+
+
+def ensure_free_space(needed, out_dir: Path, name: str) -> bool:
+    """Check the destination drive can hold this video BEFORE downloading.
+
+    The video is first downloaded to a temporary file and then converted
+    into the final MP4 on the same drive, so about twice its size is
+    needed at the peak (plus a safety margin). If there isn't enough room
+    the user can free up space and re-check, skip this video, or quit.
+
+    Returns True to go ahead, False to skip this video.
+    Raises StopBatch if the user quits. If the size is unknown (needed is
+    None) the check is skipped - the disk-full handler still protects us."""
+    if not needed:
+        return True
+
+    required = 2 * needed + SAFETY_MARGIN_BYTES
+    while True:
+        try:
+            free = shutil.disk_usage(out_dir).free
+        except OSError:
+            return True  # can't measure - don't block the download
+        if free >= required:
+            return True
+
+        print(f"\n    NOT ENOUGH DISK SPACE for {name}")
+        print(f"      needed : about {format_size(required)} "
+              f"(download + converted copy + safety margin)")
+        print(f"      free   : {format_size(free)}  on  {out_dir}")
+        answer = input(
+            "    Free up some space, then press ENTER to check again,\n"
+            "    or type S to skip this video, or Q to quit the batch: "
+        ).strip().lower()
+        if answer.startswith("s"):
+            return False
+        if answer.startswith("q"):
+            raise StopBatch()
+
+
+def get_remote_size(session, url: str):
+    """Best-effort size of a file on the server (None if unknown)."""
+    try:
+        r = session.head(url, allow_redirects=True, timeout=20)
+        n = r.headers.get("Content-Length", "")
+        if r.ok and n.isdigit() and int(n) > 0:
+            return int(n)
+    except Exception:
+        pass
+    try:
+        with session.get(url, headers={"Range": "bytes=0-0"}, stream=True, timeout=20) as r:
+            total = r.headers.get("Content-Range", "").rsplit("/", 1)[-1]  # "bytes 0-0/12345"
+            if total.isdigit():
+                return int(total)
+    except Exception:
+        pass
+    return None
+
+
+# ----------------------------------------------------------------------
 # Step 1: Open the browser, capture ALL stream URLs
 # ----------------------------------------------------------------------
 
@@ -208,6 +337,7 @@ def launch_browser(p, profile_dir: Path):
         headless=False,
         viewport={"width": 1400, "height": 900},
         user_agent=USER_AGENT,
+        args=["--autoplay-policy=no-user-gesture-required", "--mute-audio"],
     )
 
     attempts = [("chrome", "Google Chrome"), ("msedge", "Microsoft Edge"), (None, "Chromium")]
@@ -228,29 +358,76 @@ def launch_browser(p, profile_dir: Path):
     sys.exit(1)
 
 
-def capture_streams(page_url: str):
-    """Open Chromium, navigate to the Panopto page, and capture every
-    HLS master playlist / variant playlist and direct CloudFront MP4
-    request seen, until things go quiet for a while."""
+# Safety limit: how many times the script may press the login button per
+# batch. A wrong saved password would otherwise be retried again and again,
+# which could lock your university account.
+MAX_AUTO_LOGIN_CLICKS = 2
+_auto_login = {"clicks": 0}
 
-    profile_dir = get_profile_dir()
+
+def try_auto_login(page, state: dict) -> bool:
+    """If the Moodle login form (button id="loginbtn") is on screen AND the
+    browser has already auto-filled your saved username + password, press
+    the login button for you. The script never types, reads or stores your
+    credentials - Chrome's own password manager does the filling.
+
+    Returns True when no further checks are needed for this lecture, and
+    False when the login form simply hasn't appeared yet."""
+    try:
+        button = page.locator("#loginbtn").first
+        if page.locator("#loginbtn").count() == 0 or not button.is_visible():
+            return False
+    except Exception:
+        return False
+
+    if _auto_login["clicks"] >= MAX_AUTO_LOGIN_CLICKS:
+        print("Login form detected again - please log in manually in the browser window.")
+        return True
+
+    filled = False
+    try:
+        filled = page.locator("#password:-webkit-autofill").count() > 0
+    except Exception:
+        pass
+
+    if filled:
+        _auto_login["clicks"] += 1
+        print("Login form detected with saved credentials - logging in automatically...")
+        try:
+            button.click(timeout=5000)
+        except Exception as e:
+            print(f"  (could not press the login button: {e})")
+        return True
+
+    state["checks"] = state.get("checks", 0) + 1
+    if state["checks"] >= 3:
+        print("Login form detected, no saved credentials - please log in manually in the browser window.")
+        return True
+    return False
+
+
+def capture_streams(page, context, page_url: str):
+    """Navigate the already-open browser tab to a Panopto lecture and
+    capture every HLS master playlist / variant playlist and direct
+    CloudFront MP4 request seen, until things go quiet for a while.
+
+    The browser stays open between lectures, so you only have to log in
+    once per batch."""
+
     captured = {"m3u8": [], "mp4": []}
 
-    with sync_playwright() as p:
-        context = launch_browser(p, profile_dir)
-        page = context.pages[0] if context.pages else context.new_page()
+    def on_request(request):
+        url = request.url
+        if ".m3u8" in url:
+            if url not in captured["m3u8"]:
+                captured["m3u8"].append(url)
+        elif ".mp4" in url and "cloudfront" in url.lower():
+            if url not in captured["mp4"]:
+                captured["mp4"].append(url)
 
-        def on_request(request):
-            url = request.url
-            if ".m3u8" in url:
-                if url not in captured["m3u8"]:
-                    captured["m3u8"].append(url)
-            elif ".mp4" in url and "cloudfront" in url.lower():
-                if url not in captured["mp4"]:
-                    captured["mp4"].append(url)
+    page.on("request", on_request)
 
-        page.on("request", on_request)
-
+    try:
         print("Navigating to the Panopto page...")
         try:
             page.goto(page_url, wait_until="domcontentloaded", timeout=60000)
@@ -258,10 +435,9 @@ def capture_streams(page_url: str):
             print(f"Warning: page.goto reported: {e}")
 
         print()
-        print("If needed, log in to your university account now.")
-        print("Then press PLAY on the lecture in the opened window.")
-        print("If the lecture has multiple video panels (e.g. camera +")
-        print("screen share), Panopto usually starts both automatically.")
+        print("If you are asked to log in, do it in the browser window now")
+        print("(your login is remembered, so this is usually needed only once).")
+        print("If the lecture doesn't start by itself, press PLAY.")
         print(f"Waiting up to {NETWORK_WAIT_SECONDS} seconds for stream(s)...")
         print()
 
@@ -269,6 +445,9 @@ def capture_streams(page_url: str):
         first_seen_at = None
         quiet_since = None
         last_total = 0
+        login_done = False
+        login_state = {}
+        next_login_check = time.time() + 2
 
         while time.time() < deadline:
             total = len(captured["m3u8"]) + len(captured["mp4"])
@@ -290,6 +469,12 @@ def capture_streams(page_url: str):
                 if now - first_seen_at >= MAX_COLLECT_SECONDS:
                     break
 
+            # Until streams show up, watch for the login form (checked
+            # every ~2 seconds) and press its button if Chrome pre-filled it.
+            if not login_done and first_seen_at is None and time.time() >= next_login_check:
+                login_done = try_auto_login(page, login_state)
+                next_login_check = time.time() + 2
+
             page.wait_for_timeout(500)
 
         try:
@@ -298,7 +483,15 @@ def capture_streams(page_url: str):
             title = None
 
         cookies = context.cookies()
-        context.close()
+
+    finally:
+        page.remove_listener("request", on_request)
+        # Leave the lecture page so the video stops playing/buffering
+        # while we download, and the tab is clean for the next lecture.
+        try:
+            page.goto("about:blank")
+        except Exception:
+            pass
 
     return captured, cookies, title
 
@@ -493,6 +686,7 @@ def download_piece(session, url, offset, length, out_fh, retries=4):
     if offset is not None and length is not None:
         headers["Range"] = f"bytes={offset}-{offset + length - 1}"
 
+    start_pos = out_fh.tell()
     last_error = None
     for attempt in range(1, retries + 1):
         try:
@@ -504,7 +698,13 @@ def download_piece(session, url, offset, length, out_fh, retries=4):
                         out_fh.write(chunk)
             return
         except Exception as e:
+            if is_disk_full(e):
+                raise  # retrying can't help - let the caller clean up
             last_error = e
+            # Throw away any half-written data from the failed attempt, so
+            # the retry doesn't leave duplicated bytes in the file.
+            out_fh.seek(start_pos)
+            out_fh.truncate()
             time.sleep(1.5 * attempt)
     raise RuntimeError(f"Failed to download {url}: {last_error}")
 
@@ -537,6 +737,12 @@ def remux_to_final(ffmpeg: str, temp_file: Path, final_file: Path):
     if result.returncode != 0:
         print("\nffmpeg failed:")
         print(result.stderr[-3000:])
+        remove_quietly(final_file)  # don't leave a broken partial file behind
+        try:
+            if shutil.disk_usage(final_file.parent).free < SAFETY_MARGIN_BYTES:
+                print("This is probably caused by a full disk - free up some space.")
+        except OSError:
+            pass
         print(f"Raw downloaded file is still available at:\n  {temp_file}")
         return False
     return True
@@ -559,18 +765,35 @@ def download_hls_stream(urls, session, ffmpeg, temp_dir, final_file: Path) -> bo
     if temp_file.exists():
         temp_file.unlink()
 
+    # Exact download size, taken from the byte ranges listed in the playlist
+    total_bytes = None
+    if all(length is not None for _u, _o, length in segments):
+        total_bytes = (init_length or 0) + sum(length for _u, _o, length in segments)
+
     print(f"    segments: {len(segments)}")
+    if total_bytes:
+        print(f"    size: {format_size(total_bytes)}")
+    if not ensure_free_space(total_bytes, final_file.parent, final_file.name):
+        print("    skipped (not enough disk space)")
+        return False
 
-    with open(temp_file, "wb") as out_fh:
-        if init_uri:
-            download_piece(session, init_uri, init_offset, init_length, out_fh)
-            done_pieces += 1
-            print_progress(done_pieces, total_pieces)
+    try:
+        with open(temp_file, "wb") as out_fh:
+            if init_uri:
+                download_piece(session, init_uri, init_offset, init_length, out_fh)
+                done_pieces += 1
+                print_progress(done_pieces, total_pieces)
 
-        for seg_uri, offset, length in segments:
-            download_piece(session, seg_uri, offset, length, out_fh)
-            done_pieces += 1
-            print_progress(done_pieces, total_pieces)
+            for seg_uri, offset, length in segments:
+                download_piece(session, seg_uri, offset, length, out_fh)
+                done_pieces += 1
+                print_progress(done_pieces, total_pieces)
+    except Exception as e:
+        if is_disk_full(e):
+            print("\n    The disk ran out of space - download stopped and the partial file removed.")
+            remove_quietly(temp_file)
+            return False
+        raise
 
     ok = remux_to_final(ffmpeg, temp_file, final_file)
     if ok and temp_file.exists():
@@ -586,8 +809,22 @@ def download_direct_mp4_stream(urls, session, ffmpeg, temp_dir, final_file: Path
     if temp_file.exists():
         temp_file.unlink()
 
-    with open(temp_file, "wb") as out_fh:
-        download_piece(session, mp4_url, None, None, out_fh)
+    size = get_remote_size(session, mp4_url)
+    if size:
+        print(f"    size: {format_size(size)}")
+    if not ensure_free_space(size, final_file.parent, final_file.name):
+        print("    skipped (not enough disk space)")
+        return False
+
+    try:
+        with open(temp_file, "wb") as out_fh:
+            download_piece(session, mp4_url, None, None, out_fh)
+    except Exception as e:
+        if is_disk_full(e):
+            print("\n    The disk ran out of space - download stopped and the partial file removed.")
+            remove_quietly(temp_file)
+            return False
+        raise
 
     ok = remux_to_final(ffmpeg, temp_file, final_file)
     if ok and temp_file.exists():
@@ -599,11 +836,12 @@ def download_direct_mp4_stream(urls, session, ffmpeg, temp_dir, final_file: Path
 # Main
 # ----------------------------------------------------------------------
 
-def process_lecture(page_url: str, ffmpeg: str, output_dir: Path, temp_dir: Path) -> bool:
+def process_lecture(page, context, page_url: str, ffmpeg: str,
+                    output_dir: Path, temp_dir: Path) -> bool:
     """Download every video stream found on one Panopto lecture page.
     Returns True if at least one stream was saved successfully."""
 
-    captured, cookies, page_title = capture_streams(page_url)
+    captured, cookies, page_title = capture_streams(page, context, page_url)
 
     if not captured["m3u8"] and not captured["mp4"]:
         print("\nNo video stream was detected.")
@@ -639,6 +877,8 @@ def process_lecture(page_url: str, ffmpeg: str, output_dir: Path, temp_dir: Path
         print(f"\n=== Stream {stream_index}/{total_streams} (HLS) -> {final_file.name} ===")
         try:
             ok = download_hls_stream(urls, session, ffmpeg, temp_dir, final_file)
+        except StopBatch:
+            raise
         except Exception as e:
             print(f"    FAILED: {e}")
             ok = False
@@ -656,6 +896,8 @@ def process_lecture(page_url: str, ffmpeg: str, output_dir: Path, temp_dir: Path
         print(f"\n=== Stream {stream_index}/{total_streams} (direct MP4) -> {final_file.name} ===")
         try:
             ok = download_direct_mp4_stream(urls, session, ffmpeg, temp_dir, final_file)
+        except StopBatch:
+            raise
         except Exception as e:
             print(f"    FAILED: {e}")
             ok = False
@@ -667,7 +909,7 @@ def process_lecture(page_url: str, ffmpeg: str, output_dir: Path, temp_dir: Path
 
     print("\n" + "=" * 50)
     if results:
-        print("            DOWNLOAD COMPLETE")
+        print("            LECTURE DOWNLOADED")
         print("=" * 50)
         print(f"\nSaved {len(results)} file(s) to: {folder}")
         for f in results:
@@ -687,13 +929,115 @@ def ask_yes_no(prompt: str, default_yes: bool = True) -> bool:
     return answer in ("y", "yes", "כן")
 
 
+URL_PATTERN = re.compile(r"https?://[^\s\"'<>]+")
+
+
+def read_url_batch() -> list:
+    """Let the user paste up to MAX_BATCH_URLS lecture links - one per
+    line, or several in the same line. An empty line finishes the list."""
+    print(f"\nPaste the Panopto lecture URLs (up to {MAX_BATCH_URLS}).")
+    print("One per line, or several on the same line.")
+    print("Press ENTER on an empty line when you're done.")
+
+    urls = []
+    limit_warned = False
+
+    while True:
+        line = input("> ").strip()
+        if not line:
+            break
+
+        found = URL_PATTERN.findall(line)
+        if not found:
+            print("  (no URL found in that line - ignored)")
+            continue
+
+        for url in found:
+            if url in urls:
+                continue  # silently skip duplicates
+            if len(urls) >= MAX_BATCH_URLS:
+                if not limit_warned:
+                    print(f"  Limit of {MAX_BATCH_URLS} links reached - extra links are ignored.")
+                    limit_warned = True
+                continue
+            urls.append(url)
+
+    if urls:
+        print(f"\n{len(urls)} lecture(s) queued.")
+    return urls
+
+
+def process_batch(urls: list, ffmpeg: str, output_dir: Path, temp_dir: Path):
+    """Download the given lectures one after another, in ONE browser
+    window. Each lecture is captured and downloaded right away (stream
+    links can expire, so we don't collect them all first)."""
+    total = len(urls)
+    succeeded = []
+    failed = []
+
+    with sync_playwright() as p:
+        context = launch_browser(p, get_profile_dir())
+        load_saved_cookies(context)
+        _auto_login["clicks"] = 0
+        page = context.pages[0] if context.pages else context.new_page()
+
+        try:
+            for idx, url in enumerate(urls, start=1):
+                print("\n" + "#" * 50)
+                print(f"  LECTURE {idx} of {total}")
+                print("#" * 50)
+                print(url)
+
+                browser_closed = False
+                stop_requested = False
+                try:
+                    ok = process_lecture(page, context, url, ffmpeg, output_dir, temp_dir)
+                except StopBatch:
+                    ok = False
+                    stop_requested = True
+                except Exception as e:
+                    print(f"\nSomething went wrong with this lecture: {e}")
+                    ok = False
+                    browser_closed = "closed" in str(e).lower()
+
+                (succeeded if ok else failed).append(url)
+                save_cookies(context)  # remember the login for next time
+
+                if stop_requested:
+                    print("\nStopping the batch as requested.")
+                    failed.extend(urls[idx:])
+                    break
+
+                if browser_closed:
+                    print("\nThe browser window was closed - stopping the batch.")
+                    failed.extend(urls[idx:])
+                    break
+        finally:
+            try:
+                context.close()
+            except Exception:
+                pass
+
+    try:
+        temp_dir.rmdir()  # only succeeds when empty, i.e. nothing left over
+    except OSError:
+        pass
+
+    print("\n" + "=" * 50)
+    print(f"  BATCH FINISHED: {len(succeeded)} of {total} lecture(s) downloaded")
+    print("=" * 50)
+    if failed:
+        print("\nThese lecture(s) were NOT downloaded - you can paste them again:")
+        for u in failed:
+            print(f"  {u}")
+
+
 def main():
     print("=" * 50)
     print("        PANOPTO LECTURE DOWNLOADER")
     print("=" * 50)
 
     ffmpeg = find_ffmpeg()
-    temp_dir = get_temp_dir()
 
     config = load_config()
     default_dir = Path(config.get("output_dir", str(get_desktop_dir())))
@@ -718,17 +1062,20 @@ def main():
     save_config(config)
     print(f"(This location will be remembered for next time: {output_dir})")
 
-    while True:
-        page_url = input("\nPaste Panopto lecture URL: ").strip()
-        if not page_url.lower().startswith("http"):
-            print("That doesn't look like a valid URL.")
-        else:
-            try:
-                process_lecture(page_url, ffmpeg, output_dir, temp_dir)
-            except Exception as e:
-                print(f"\nSomething went wrong: {e}")
+    # Temporary files live next to the final videos, so a nearly full system
+    # drive (C:) is never used when saving to another drive.
+    temp_dir = output_dir / "_panopto_temp"
+    temp_dir.mkdir(parents=True, exist_ok=True)
+    report_free_space(output_dir)
 
-        if not ask_yes_no("\nDownload another lecture?"):
+    while True:
+        urls = read_url_batch()
+        if urls:
+            process_batch(urls, ffmpeg, output_dir, temp_dir)
+        else:
+            print("\nNo URLs entered.")
+
+        if not ask_yes_no("\nDownload more lectures?"):
             break
 
     print("\nDone. Goodbye!")
